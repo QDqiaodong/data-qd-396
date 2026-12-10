@@ -39,7 +39,21 @@ The management connection also accepts:
 - `{"op":"ack","reader":"a","page":"<token>"}` releases only reader `a`'s current page and returns `{"acked":true}`. Unknown, stale or another reader's token returns `{"error":"unknown page"}` and releases nothing.
 - The two readers' pages may overlap. Acknowledging one does not affect the other's pinned page. Unacked pages pin their own up-to-256 records; writes and window advancement continue indefinitely.
 
-The archive directory contains one atomically replaced binary state file plus a zero-length flock file; temporary files are removed on startup. At quiescence the retained state is bounded by the 512-record window and the two pinned pages (at most 1024 maximum-size records), keeping the total length of files in the directory below 1.75 MiB.
+The archive directory contains one atomically replaced binary state file, an append-only journal, plus a zero-length flock file; temporary files are removed on startup. At quiescence the retained state is bounded by the 512-record window and the two pinned pages (at most 1024 maximum-size records), keeping the total length of files in the directory below 1.75 MiB.
+
+## Fixed-device byte-position resume
+
+In archive mode the four fixed devices `d0`..`d3` own durable logical byte streams that survive disconnects and whole-service restarts, independently of any TCP connection. Send
+
+```json
+{"op":"resume_feed","device":"d0","offset":128,"data":"...hex..."}
+```
+
+- `device` is one of `d0`, `d1`, `d2`, `d3`; `offset` is an integer from 0 to 2^63−1 naming the device's next byte position (starting at 0); `data` is the same hex encoding as `feed` and must decode to at least one byte. The request line, 1024-byte record limit, framing results and global archive numbering are identical to `feed`, and a successful reply is `{"records":...,"archive_ids":...,"next_offset":...}`. Every accepted byte advances the position, including bytes of half records and bytes swallowed inside an oversized discard.
+- A request at the current position continues the stream. Reconnecting changes nothing about device identity. Re-sending the device's most recent successful request with the same start offset and identical bytes returns the original reply field for field, including its archive ids, even after those records have left the rolling window. Every other offset conflict — same start with different bytes, a partial resend, or skipped bytes — returns `{"error":"offset mismatch","next_offset":<current position>}` and advances nothing. Invalid parameters and requests whose end position would pass 2^63 return `error` without consuming bytes or ids. Concurrent requests for one device are explainable as some serial order.
+- The position, partial record, in-progress oversized discard, bound record generation and the last successful reply are all part of the durable state. After a forced exit of the whole service group they are restored; a request whose reply never arrived takes effect as a complete batch or not at all. A torn journal tail is truncated on startup; a journal left stale by a crash during snapshot compaction is detected via its header token and reset to the snapshot.
+
+The management connection additionally accepts `{"op":"safe_reload","expected":N,"delimiter":D}` with the same parameters and successful reply as `reload`. The generation conflict check runs first; if it passes but any resume device is not on a record boundary (a half record or an active oversized discard), the call returns `{"error":"unfinished devices","devices":[...]}` listing every such device sorted by name and changes no generation. Otherwise the generation advances and subsequent new records bind it. Connection-local `feed` half records never block `safe_reload`, an ordinary `reload` still changes generations with half records present, and both kinds of record keep the generation bound by their first byte. Resume writes, `reload` and `safe_reload` commit in one ordered critical section, so their results are explainable as a serial sequence.
 
 Python 3.11 standard library. The synthetic demo changes the boundary on one TCP connection and recovers after an oversized record.
 

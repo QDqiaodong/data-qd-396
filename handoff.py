@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from framing import Framer, Profile  # noqa: E402
 from archive import ArchiveError, ArchiveStore  # noqa: E402
+from resume import ResumeManager  # noqa: E402
 
 
 CONTROL_HELLO = b'H'
@@ -36,6 +37,7 @@ CONTROL_SNAPSHOT = b'S'
 CONTROL_TRANSFER = b'T'
 CONTROL_DROP = b'D'
 CONTROL_SHUTDOWN = b'X'
+CONTROL_PROFILE = b'P'
 RESULT_OK = b'K'
 
 ENVELOPE_LIMIT = 4096
@@ -140,6 +142,10 @@ def worker_main(control_fd, limit):
             elif tag == CONTROL_DROP:
                 (session_id,) = struct.unpack('>I', payload)
                 sessions.pop(session_id, None)
+                write_frame(control, RESULT_OK)
+            elif tag == CONTROL_PROFILE:
+                generation, delimiter = struct.unpack('>IB', payload)
+                profile.current = (generation, delimiter)
                 write_frame(control, RESULT_OK)
             elif tag == CONTROL_SHUTDOWN:
                 break
@@ -260,6 +266,20 @@ class Worker:
             except OSError:
                 self._dead = True
 
+    def set_profile(self, generation, delimiter):
+        frame = (CONTROL_PROFILE
+                 + struct.pack('>IB', generation, delimiter))
+        with self.lock:
+            self._guard()
+            try:
+                write_frame(self.control, frame)
+                ack = read_frame(self.control)
+            except OSError as error:
+                self._dead = True
+                raise ProcessLookupError('worker exited') from error
+        if ack != RESULT_OK:
+            raise RuntimeError('worker rejected profile update')
+
     def close(self):
         with self.lock:
             already_dead = self._dead
@@ -359,6 +379,11 @@ class WorkerPool:
             worker = self.active
         worker.drop(session_id)
 
+    def set_active_profile(self, generation, delimiter):
+        with self.lock:
+            worker = self.active
+        worker.set_profile(generation, delimiter)
+
     def close_all(self):
         with self.lock:
             workers = [self.active]
@@ -406,6 +431,23 @@ class DeviceHandler(socketserver.StreamRequestHandler):
             server.pool.drop_session(session_id)
 
 
+def parse_resume_line(line):
+    """Return a resume_feed request dict when the line carries one.
+
+    Envelope errors and every other op fall through to the worker so the
+    historical connection-local protocol stays byte-for-byte unchanged.
+    """
+    if len(line) > ENVELOPE_LIMIT or not line.endswith(b'\n'):
+        return None
+    try:
+        req = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(req, dict) or req.get('op') != 'resume_feed':
+        return None
+    return req
+
+
 class ManagementHandler(socketserver.StreamRequestHandler):
     def handle(self):
         try:
@@ -430,6 +472,10 @@ class ManagementHandler(socketserver.StreamRequestHandler):
                     result = self.server.pool.stage()
                 elif op == 'switch' and type(req.get('candidate_pid')) is int:
                     result = self.server.pool.switch(req['candidate_pid'])
+                elif op == 'safe_reload' and self.server.service is not None:
+                    result = self.server.service.handle_safe_reload(
+                        req.get('expected'), req.get('delimiter')
+                    )
                 elif self.server.archive is not None and op == 'read':
                     try:
                         result = self.server.archive.read_page(
@@ -449,7 +495,8 @@ class ManagementHandler(socketserver.StreamRequestHandler):
                     result = {'error': 'expected workers, stage or switch'}
                 else:
                     result = {
-                        'error': 'expected workers, stage, switch, read or ack'
+                        'error': 'expected workers, stage, switch, safe_reload, '
+                                 'read or ack'
                     }
                 self.reply(result)
         except (ConnectionResetError, BrokenPipeError):
@@ -476,10 +523,11 @@ class DeviceServer(_ThreadingServer):
 
 
 class ManagementServer(_ThreadingServer):
-    def __init__(self, address, pool, archive=None):
+    def __init__(self, address, pool, archive=None, service=None):
         super().__init__(address, ManagementHandler)
         self.pool = pool
         self.archive = archive
+        self.service = service
 
 
 class Service:
@@ -498,12 +546,19 @@ class Service:
             if self.archive is not None else None
         )
         self.pool = WorkerPool(limit, initial_snapshot=initial_snapshot)
+        # The fixed-device resume registry lives in the service process next
+        # to its durable archive and is unaffected by worker handovers.
+        self.resume = (
+            ResumeManager(self.archive, limit)
+            if self.archive is not None else None
+        )
         self.device_request_lock = Lock()
         self.device_server = DeviceServer(
             ('127.0.0.1', device_port), self.pool, service=self
         )
         self.management_server = ManagementServer(
-            ('127.0.0.1', management_port), self.pool, archive=self.archive
+            ('127.0.0.1', management_port), self.pool,
+            archive=self.archive, service=self,
         )
         self._threads = []
 
@@ -514,12 +569,43 @@ class Service:
         # id/profile commit order match the order in which device operations
         # are accepted by the service.
         with self.device_request_lock:
+            if self.resume is not None:
+                resume_req = parse_resume_line(line)
+                if resume_req is not None:
+                    return self.resume.handle_request(resume_req)
             result = self.pool.dispatch(session_id, line)
             if self.archive is not None:
                 try:
                     result = self.archive.commit_device_result(result)
-                except (ArchiveError, OSError, ValueError) as error:
+                    # Mirror a durable profile change into the active worker
+                    # so connection-local feed framers see the same profile.
+                    if (
+                        isinstance(result, dict)
+                        and 'error' not in result
+                        and 'records' not in result
+                        and type(result.get('generation')) is int
+                    ):
+                        self.pool.set_active_profile(
+                            result['generation'], result['delimiter']
+                        )
+                except (ArchiveError, OSError, ValueError,
+                        ProcessLookupError) as error:
                     return {'error': f'archive persistence failed: {error}'}
+            return result
+
+    def handle_safe_reload(self, expected, delimiter):
+        with self.device_request_lock:
+            try:
+                result = self.resume.safe_reload(expected, delimiter)
+            except ValueError as error:
+                return {'error': str(error)}
+            if 'error' not in result:
+                try:
+                    self.pool.set_active_profile(
+                        result['generation'], result['delimiter']
+                    )
+                except ProcessLookupError:
+                    return {'error': 'worker unavailable'}
             return result
 
     @property
