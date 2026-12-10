@@ -27,6 +27,7 @@ from threading import Lock, Thread
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from framing import Framer, Profile  # noqa: E402
+from archive import ArchiveError, ArchiveStore  # noqa: E402
 
 
 CONTROL_HELLO = b'H'
@@ -286,10 +287,10 @@ class Worker:
 # --------------------------------------------------------------------------- #
 
 class WorkerPool:
-    def __init__(self, limit):
+    def __init__(self, limit, initial_snapshot=None):
         self.limit = limit
         self.lock = Lock()
-        self.active = Worker(limit)
+        self.active = Worker(limit, initial_snapshot)
         self.candidate = None
 
     def workers_info(self):
@@ -385,7 +386,12 @@ class DeviceHandler(socketserver.StreamRequestHandler):
                 line = self.rfile.readline(ENVELOPE_LIMIT + 1)
                 if not line:
                     return
-                result = server.pool.dispatch(session_id, line)
+                if server.service is not None:
+                    result = server.service.handle_device_request(
+                        session_id, line
+                    )
+                else:
+                    result = server.pool.dispatch(session_id, line)
                 try:
                     self.wfile.write(json.dumps(result).encode() + b'\n')
                     self.wfile.flush()
@@ -424,8 +430,27 @@ class ManagementHandler(socketserver.StreamRequestHandler):
                     result = self.server.pool.stage()
                 elif op == 'switch' and type(req.get('candidate_pid')) is int:
                     result = self.server.pool.switch(req['candidate_pid'])
-                else:
+                elif self.server.archive is not None and op == 'read':
+                    try:
+                        result = self.server.archive.read_page(
+                            req.get('reader'),
+                            req.get('start'),
+                            req.get('count'),
+                        )
+                    except ArchiveError as error:
+                        result = {'error': str(error)}
+                elif self.server.archive is not None and op == 'ack':
+                    result = self.server.archive.ack_page(
+                        req.get('reader'), req.get('page')
+                    )
+                elif self.server.archive is None:
+                    # Keep the unarchived management protocol byte-for-byte
+                    # compatible with the original implementation.
                     result = {'error': 'expected workers, stage or switch'}
+                else:
+                    result = {
+                        'error': 'expected workers, stage, switch, read or ack'
+                    }
                 self.reply(result)
         except (ConnectionResetError, BrokenPipeError):
             return
@@ -436,9 +461,10 @@ class ManagementHandler(socketserver.StreamRequestHandler):
 
 
 class DeviceServer(_ThreadingServer):
-    def __init__(self, address, pool):
+    def __init__(self, address, pool, service=None):
         super().__init__(address, DeviceHandler)
         self.pool = pool
+        self.service = service
         self._session_lock = Lock()
         self._next_session = 1
 
@@ -450,20 +476,51 @@ class DeviceServer(_ThreadingServer):
 
 
 class ManagementServer(_ThreadingServer):
-    def __init__(self, address, pool):
+    def __init__(self, address, pool, archive=None):
         super().__init__(address, ManagementHandler)
         self.pool = pool
+        self.archive = archive
 
 
 class Service:
     """Long-lived service process holding both listeners and all sockets."""
 
-    def __init__(self, device_port=0, management_port=0, limit=256):
-        self.pool = WorkerPool(limit)
-        self.device_server = DeviceServer(('127.0.0.1', device_port), self.pool)
+    def __init__(self, device_port=0, management_port=0, limit=None,
+                 archive_dir=None):
+        # The standalone default remains the historical 256-byte record cap.
+        # Archive mode's stated maximum is 1024 bytes unless --limit overrides it.
+        if limit is None:
+            limit = 1024 if archive_dir is not None else 256
+        self.record_limit = limit
+        self.archive = ArchiveStore(archive_dir) if archive_dir else None
+        initial_snapshot = (
+            self.archive.worker_initial_snapshot()
+            if self.archive is not None else None
+        )
+        self.pool = WorkerPool(limit, initial_snapshot=initial_snapshot)
+        self.device_request_lock = Lock()
+        self.device_server = DeviceServer(
+            ('127.0.0.1', device_port), self.pool, service=self
+        )
         self.management_server = ManagementServer(
-            ('127.0.0.1', management_port), self.pool)
+            ('127.0.0.1', management_port), self.pool, archive=self.archive
+        )
         self._threads = []
+
+    def handle_device_request(self, session_id, line):
+        # Keep worker framing and durable archive commitment in one ordered
+        # critical section for each device request.  The worker itself already
+        # serializes control requests; this additionally makes the archive
+        # id/profile commit order match the order in which device operations
+        # are accepted by the service.
+        with self.device_request_lock:
+            result = self.pool.dispatch(session_id, line)
+            if self.archive is not None:
+                try:
+                    result = self.archive.commit_device_result(result)
+                except (ArchiveError, OSError, ValueError) as error:
+                    return {'error': f'archive persistence failed: {error}'}
+            return result
 
     @property
     def device_address(self):
@@ -489,20 +546,31 @@ class Service:
         self.device_server.server_close()
         self.management_server.server_close()
         self.pool.close_all()
+        if self.archive is not None:
+            self.archive.close()
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', type=int, default=7700)
     parser.add_argument('--management-port', type=int, default=7701)
-    parser.add_argument('--limit', type=int, default=256)
+    parser.add_argument(
+        '--limit', type=int, default=None,
+        help='maximum bytes accepted in one record (default 256, or 1024 with --archive-dir)',
+    )
+    parser.add_argument('--archive-dir', default=None,
+                        help='enable the recoverable rolling archive in this directory')
     parser.add_argument('--worker', action='store_true')
     parser.add_argument('--control-fd', type=int)
     args = parser.parse_args()
     if args.worker:
-        worker_main(args.control_fd, args.limit)
+        worker_main(args.control_fd, args.limit if args.limit is not None else 256)
         return
-    with Service(args.port, args.management_port, args.limit):
+    record_limit = args.limit
+    if record_limit is None:
+        record_limit = 1024 if args.archive_dir else 256
+    with Service(args.port, args.management_port, record_limit,
+                  archive_dir=args.archive_dir):
         try:
             while True:
                 time.sleep(3600)
