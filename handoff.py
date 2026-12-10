@@ -1,0 +1,514 @@
+"""Online worker handoff without dropping device TCP connections.
+
+The long-lived service process owns the listening sockets and every device
+connection.  Feed/reload computation runs in a worker child process.  A
+candidate worker can be staged and then take over: the full framing state
+(profile generation/delimiter and one Framer per device connection, including
+half records and in-progress oversized discards) is transferred to the
+candidate before the old worker exits.  Device sockets never move, so half
+sent request lines, unread replies and partial records all survive the
+handover.
+"""
+
+import argparse
+import json
+import os
+import signal
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import time
+from threading import Lock, Thread
+
+# Under -I the script directory is absent from sys.path; add it explicitly so
+# the worker child can still import the sibling framing module.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from framing import Framer, Profile  # noqa: E402
+
+
+CONTROL_HELLO = b'H'
+CONTROL_REQUEST = b'Q'
+CONTROL_SNAPSHOT = b'S'
+CONTROL_TRANSFER = b'T'
+CONTROL_DROP = b'D'
+CONTROL_SHUTDOWN = b'X'
+RESULT_OK = b'K'
+
+ENVELOPE_LIMIT = 4096
+
+
+def recv_exact(sock, size):
+    chunks = []
+    remaining = size
+    while remaining:
+        chunk = sock.recv(remaining)
+        if not chunk:
+            raise ConnectionError('control stream closed')
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b''.join(chunks)
+
+
+def write_frame(sock, payload):
+    sock.sendall(struct.pack('>I', len(payload)) + payload)
+
+
+def read_frame(sock):
+    header = recv_exact(sock, 4)
+    (length,) = struct.unpack('>I', header)
+    return recv_exact(sock, length)
+
+
+def handle_line(profile, framer, line, limit):
+    """Mirror of framing.Connection.handle, usable inside a worker."""
+    try:
+        if len(line) > ENVELOPE_LIMIT or not line.endswith(b'\n'):
+            return {'error': 'invalid envelope length'}, framer
+        req = json.loads(line)
+        if not isinstance(req, dict):
+            raise ValueError('expected object')
+        if req.get('op') == 'reload':
+            return profile.reload(req.get('expected'), req.get('delimiter')), framer
+        if req.get('op') == 'feed' and isinstance(req.get('data'), str):
+            if framer is None:
+                framer = Framer(profile, limit)
+            return {'records': framer.feed(bytes.fromhex(req['data']))}, framer
+        raise ValueError('expected feed or reload')
+    except (ValueError, RecursionError) as error:
+        return {'error': str(error)}, framer
+
+
+def framer_state(framer):
+    return {
+        'active': list(framer.active) if framer.active is not None else None,
+        'pending': framer.pending.hex(),
+        'discard': framer.discard,
+    }
+
+
+def restore_framer(profile, state, limit):
+    framer = Framer(profile, limit)
+    framer.active = tuple(state['active']) if state['active'] is not None else None
+    framer.pending = bytearray.fromhex(state['pending'])
+    framer.discard = state['discard']
+    return framer
+
+
+# --------------------------------------------------------------------------- #
+# Worker child process
+# --------------------------------------------------------------------------- #
+
+def worker_main(control_fd, limit):
+    # The service process owns lifecycle: ignore terminal signals delivered
+    # to the process group and exit only via the control channel or when it
+    # closes.  This keeps a Ctrl-C from dumping a traceback in the worker.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    control = socket.socket(fileno=control_fd)
+    profile = Profile()
+    sessions = {}
+    write_frame(control, CONTROL_HELLO)
+    init = read_frame(control)
+    if init:
+        _apply_snapshot(profile, sessions, json.loads(init), limit)
+    write_frame(control, RESULT_OK)
+    try:
+        while True:
+            frame = read_frame(control)
+            tag, payload = frame[:1], frame[1:]
+            if tag == CONTROL_REQUEST:
+                (session_id,) = struct.unpack('>I', payload[:4])
+                framer = sessions.get(session_id)
+                result, framer = handle_line(profile, framer, payload[4:], limit)
+                if framer is not None:
+                    sessions[session_id] = framer
+                write_frame(control, RESULT_OK + json.dumps(result).encode())
+            elif tag == CONTROL_SNAPSHOT:
+                snapshot = {
+                    'profile': list(profile.snapshot()),
+                    'sessions': {str(sid): framer_state(framer)
+                                 for sid, framer in sessions.items()},
+                }
+                write_frame(control, json.dumps(snapshot).encode())
+            elif tag == CONTROL_TRANSFER:
+                _apply_snapshot(profile, sessions, json.loads(payload), limit)
+                write_frame(control, RESULT_OK)
+            elif tag == CONTROL_DROP:
+                (session_id,) = struct.unpack('>I', payload)
+                sessions.pop(session_id, None)
+                write_frame(control, RESULT_OK)
+            elif tag == CONTROL_SHUTDOWN:
+                break
+    except (ConnectionError, OSError):
+        pass
+    control.close()
+    os._exit(0)
+
+
+def _apply_snapshot(profile, sessions, snapshot, limit):
+    generation, delimiter = snapshot['profile']
+    profile.current = (generation, delimiter)
+    sessions.clear()
+    for key, state in snapshot.get('sessions', {}).items():
+        sessions[int(key)] = restore_framer(profile, state, limit)
+
+
+# --------------------------------------------------------------------------- #
+# Worker handle owned by the service process
+# --------------------------------------------------------------------------- #
+
+class Worker:
+    def __init__(self, limit, snapshot=None):
+        self.limit = limit
+        self._dead = False
+        self.control, child_socket = socket.socketpair()
+        self.process = subprocess.Popen(
+            [sys.executable, '-I', os.path.abspath(__file__),
+             '--worker', '--limit', str(limit),
+             '--control-fd', str(child_socket.fileno())],
+            pass_fds=(child_socket.fileno(),))
+        child_socket.close()
+        self.lock = Lock()
+        try:
+            if read_frame(self.control) != CONTROL_HELLO:
+                raise RuntimeError('worker handshake failed')
+            write_frame(self.control,
+                        json.dumps(snapshot).encode() if snapshot else b'')
+            if read_frame(self.control) != RESULT_OK:
+                raise RuntimeError('worker initialisation failed')
+        except BaseException:
+            self.process.kill()
+            self.process.wait()
+            self.control.close()
+            raise
+        Thread(target=self._watch, daemon=True).start()
+
+    @property
+    def pid(self):
+        return self.process.pid
+
+    def _watch(self):
+        self.process.wait()
+        with self.lock:
+            self._dead = True
+        try:
+            self.control.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def is_alive(self):
+        if self._dead:
+            return False
+        if self.process.poll() is not None:
+            with self.lock:
+                self._dead = True
+            return False
+        return True
+
+    def _guard(self):
+        if self._dead:
+            raise ProcessLookupError('worker exited')
+
+    def request(self, session_id, line):
+        frame = CONTROL_REQUEST + struct.pack('>I', session_id) + line
+        with self.lock:
+            self._guard()
+            try:
+                write_frame(self.control, frame)
+                response = read_frame(self.control)
+            except OSError as error:
+                self._dead = True
+                raise ProcessLookupError('worker exited') from error
+        return json.loads(response[1:].decode())
+
+    def snapshot(self):
+        with self.lock:
+            self._guard()
+            try:
+                write_frame(self.control, CONTROL_SNAPSHOT)
+                frame = read_frame(self.control)
+            except OSError as error:
+                self._dead = True
+                raise ProcessLookupError('worker exited') from error
+        return json.loads(frame.decode())
+
+    def transfer(self, snapshot):
+        with self.lock:
+            self._guard()
+            try:
+                write_frame(self.control,
+                            CONTROL_TRANSFER + json.dumps(snapshot).encode())
+                ack = read_frame(self.control)
+            except OSError as error:
+                self._dead = True
+                raise ProcessLookupError('worker exited') from error
+        if ack != RESULT_OK:
+            raise RuntimeError('worker rejected state transfer')
+
+    def drop(self, session_id):
+        frame = CONTROL_DROP + struct.pack('>I', session_id)
+        with self.lock:
+            if self._dead:
+                return
+            try:
+                write_frame(self.control, frame)
+                read_frame(self.control)
+            except OSError:
+                self._dead = True
+
+    def close(self):
+        with self.lock:
+            already_dead = self._dead
+            if not already_dead:
+                try:
+                    write_frame(self.control, CONTROL_SHUTDOWN)
+                except OSError:
+                    pass
+        if not already_dead:
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+        with self.lock:
+            self._dead = True
+        try:
+            self.control.close()
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------- #
+# Worker pool with staging / switching logic
+# --------------------------------------------------------------------------- #
+
+class WorkerPool:
+    def __init__(self, limit):
+        self.limit = limit
+        self.lock = Lock()
+        self.active = Worker(limit)
+        self.candidate = None
+
+    def workers_info(self):
+        with self.lock:
+            return {
+                'service_pid': os.getpid(),
+                'active_pid': self.active.pid,
+                'candidate_pid': self.candidate.pid
+                if self.candidate is not None and self.candidate.is_alive()
+                else None,
+            }
+
+    def stage(self):
+        with self.lock:
+            if self.candidate is not None and self.candidate.is_alive():
+                return {'error': 'candidate pending'}
+            stale = self.candidate
+            self.candidate = None
+            try:
+                snapshot = self.active.snapshot()
+                candidate = Worker(self.limit, snapshot)
+            except (ProcessLookupError, OSError, RuntimeError):
+                if stale is not None:
+                    stale.close()
+                return {'error': 'worker unavailable'}
+            if stale is not None:
+                stale.close()
+            self.candidate = candidate
+            return {'candidate_pid': candidate.pid}
+
+    def switch(self, candidate_pid):
+        with self.lock:
+            if self.candidate is None or self.candidate.pid != candidate_pid:
+                return {'error': 'unknown candidate'}
+            if not self.candidate.is_alive():
+                dead = self.candidate
+                self.candidate = None
+                dead.close()
+                return {'error': 'candidate exited'}
+            try:
+                snapshot = self.active.snapshot()
+                self.candidate.transfer(snapshot)
+            except (ProcessLookupError, OSError, RuntimeError):
+                dead = self.candidate
+                self.candidate = None
+                dead.close()
+                return {'error': 'candidate exited'}
+            old = self.active
+            new = self.candidate
+            self.active = new
+            self.candidate = None
+        # The old worker must be genuinely gone before reporting success.
+        old.close()
+        return {'active_pid': new.pid}
+
+    def dispatch(self, session_id, line):
+        with self.lock:
+            worker = self.active
+        try:
+            return worker.request(session_id, line)
+        except ProcessLookupError:
+            return {'error': 'worker unavailable'}
+
+    def drop_session(self, session_id):
+        with self.lock:
+            worker = self.active
+        worker.drop(session_id)
+
+    def close_all(self):
+        with self.lock:
+            workers = [self.active]
+            if self.candidate is not None:
+                workers.append(self.candidate)
+        for worker in workers:
+            worker.close()
+
+
+# --------------------------------------------------------------------------- #
+# Service process listeners
+# --------------------------------------------------------------------------- #
+
+class _ThreadingServer(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class DeviceHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        server = self.server
+        session_id = server.alloc_session_id()
+        try:
+            while True:
+                line = self.rfile.readline(ENVELOPE_LIMIT + 1)
+                if not line:
+                    return
+                result = server.pool.dispatch(session_id, line)
+                try:
+                    self.wfile.write(json.dumps(result).encode() + b'\n')
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                if result.get('error') == 'invalid envelope length':
+                    return
+        except (ConnectionResetError, BrokenPipeError):
+            return
+        finally:
+            # Avoid leaking the per-connection framer inside the worker.
+            server.pool.drop_session(session_id)
+
+
+class ManagementHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        try:
+            while True:
+                line = self.rfile.readline(ENVELOPE_LIMIT + 1)
+                if not line:
+                    return
+                if len(line) > ENVELOPE_LIMIT or not line.endswith(b'\n'):
+                    self.reply({'error': 'invalid envelope length'})
+                    return
+                try:
+                    req = json.loads(line)
+                    if not isinstance(req, dict):
+                        raise ValueError('expected object')
+                except (ValueError, RecursionError):
+                    self.reply({'error': 'expected object'})
+                    continue
+                op = req.get('op')
+                if op == 'workers':
+                    result = self.server.pool.workers_info()
+                elif op == 'stage':
+                    result = self.server.pool.stage()
+                elif op == 'switch' and type(req.get('candidate_pid')) is int:
+                    result = self.server.pool.switch(req['candidate_pid'])
+                else:
+                    result = {'error': 'expected workers, stage or switch'}
+                self.reply(result)
+        except (ConnectionResetError, BrokenPipeError):
+            return
+
+    def reply(self, message):
+        self.wfile.write(json.dumps(message).encode() + b'\n')
+        self.wfile.flush()
+
+
+class DeviceServer(_ThreadingServer):
+    def __init__(self, address, pool):
+        super().__init__(address, DeviceHandler)
+        self.pool = pool
+        self._session_lock = Lock()
+        self._next_session = 1
+
+    def alloc_session_id(self):
+        with self._session_lock:
+            session_id = self._next_session
+            self._next_session += 1
+            return session_id
+
+
+class ManagementServer(_ThreadingServer):
+    def __init__(self, address, pool):
+        super().__init__(address, ManagementHandler)
+        self.pool = pool
+
+
+class Service:
+    """Long-lived service process holding both listeners and all sockets."""
+
+    def __init__(self, device_port=0, management_port=0, limit=256):
+        self.pool = WorkerPool(limit)
+        self.device_server = DeviceServer(('127.0.0.1', device_port), self.pool)
+        self.management_server = ManagementServer(
+            ('127.0.0.1', management_port), self.pool)
+        self._threads = []
+
+    @property
+    def device_address(self):
+        return self.device_server.server_address
+
+    @property
+    def management_address(self):
+        return self.management_server.server_address
+
+    def __enter__(self):
+        for server in (self.device_server, self.management_server):
+            thread = Thread(target=server.serve_forever,
+                            kwargs={'poll_interval': .02}, daemon=True)
+            thread.start()
+            self._threads.append(thread)
+        return self
+
+    def __exit__(self, *exc):
+        self.device_server.shutdown()
+        self.management_server.shutdown()
+        for thread in self._threads:
+            thread.join()
+        self.device_server.server_close()
+        self.management_server.server_close()
+        self.pool.close_all()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--port', type=int, default=7700)
+    parser.add_argument('--management-port', type=int, default=7701)
+    parser.add_argument('--limit', type=int, default=256)
+    parser.add_argument('--worker', action='store_true')
+    parser.add_argument('--control-fd', type=int)
+    args = parser.parse_args()
+    if args.worker:
+        worker_main(args.control_fd, args.limit)
+        return
+    with Service(args.port, args.management_port, args.limit):
+        try:
+            while True:
+                time.sleep(3600)
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == '__main__':
+    main()
