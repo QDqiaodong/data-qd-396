@@ -51,7 +51,20 @@ A read-only inspection call does not pin or acknowledge anything:
 - A `start` before the window returns `{"error":"archive gap","first":<first window id>}`; a `start` at or beyond the next id returns an empty `records` list. `peek` never returns a page token, never creates or releases a reader page, and never writes the journal.
 - It observes only committed state. Records of a write still in flight (even one whose partial bytes have already reached the disk) never appear, and previously visible ids are never reported as a gap. Because `peek` takes only the in-memory state lock and never waits on disk I/O, it answers promptly — within one second — on an independent management connection while an archive write is blocked waiting for the disk.
 
-The archive directory contains one atomically replaced binary state file, an append-only journal, plus a zero-length flock file; temporary files are removed on startup. At quiescence the retained state is bounded by the 512-record window and the two pinned pages (at most 1024 maximum-size records), keeping the total length of files in the directory below 1.75 MiB.
+### Content redaction
+
+```json
+{"op":"redact","ids":[400,401]}
+```
+
+- `ids` is a list of 1–32 distinct positive integers. Each id must still be addressable: inside the current 512-record window, inside one of the two outstanding (unacked) reader pages, or inside one of the four fixed devices' most recent successful `resume_feed` reply. If any id is outside all of those, the whole batch returns `{"error":"unknown record"}` and changes nothing. Invalid parameters return `error` and also change nothing.
+- A successful reply is `{"redacted":[<ids in request order>]}`. Resubmitting ids that are already redacted but still in scope succeeds with the same result.
+- Redaction keeps each id, generation, position and archive ordering. In `read`/`peek` the selected entries keep `id` and `generation`; their `record` is `null` and they carry `"redacted":true`. An outstanding page keeps its original token, its acknowledgement rules and its unselected records are unchanged. After an id slides out of the window, `peek` still reports `archive gap` by the usual rule.
+- When a fixed device resends its most recent request from the same start offset with identical bytes, the original `archive_ids`, `next_offset` and unselected records are returned as before; selected records come back with `record:null` and `"redacted":true`. Sending different bytes from that start still returns `offset mismatch` and neither appends nor advances. Later input continues any half record and keeps allocating consecutive ids. Identical bytes under a different id are separate records.
+- Redaction is atomic across the current window, reader pages and device resends. Its journal entry is fsynced before the reply, then the selected bytes are physically zeroed in the record data file. After the reply (and after recovery) neither the archive, the journal nor temporary files retain a recoverable copy of the selected content; identical content under other ids is untouched. If the process is killed before the successful reply the batch may or may not take effect, but any previously acknowledged data and progress stay intact; if the journal entry committed, the wipe is completed on recovery.
+- Existing archives keep working (older snapshots are upgraded in place). The record content lives in a separate atomically switched data file, so a redaction request's own write volume is proportional to the batch, not the retained window.
+
+The archive directory contains one atomically replaced binary state file, one atomically switched record data file, an append-only journal, plus a zero-length flock file; temporary files and superseded data files are removed on startup. At quiescence the retained state is bounded by the 512-record window and the two pinned pages (at most 1024 maximum-size records), keeping the total length of files in the directory below 1.75 MiB.
 
 ## Fixed-device byte-position resume
 

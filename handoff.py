@@ -536,6 +536,11 @@ class ManagementHandler(socketserver.StreamRequestHandler):
                         )
                     except OSError:
                         result = {'error': 'archive write failed'}
+                elif self.server.archive is not None and op == 'redact':
+                    try:
+                        result = self.server.archive.redact(req.get('ids'))
+                    except OSError:
+                        result = {'error': 'archive write failed'}
                 elif self.server.archive is None:
                     # Keep the unarchived management protocol byte-for-byte
                     # compatible with the original implementation.

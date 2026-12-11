@@ -10,6 +10,7 @@ successful request returns the original response field for field.
 from __future__ import annotations
 
 import copy
+import hashlib
 from typing import Dict, Tuple
 
 from archive import (
@@ -95,20 +96,22 @@ class ResumeManager:
             return {"error": str(error)}
 
         state = self.store.resume_states()[device]
+        data_digest = hashlib.sha256(data).digest()
 
         exact_replay = (
             state.last_offset is not None
-            and state.last_data is not None
+            and state.last_digest is not None
             and state.last_reply is not None
             and offset == state.last_offset
         )
         if exact_replay:
-            if data == state.last_data:
+            if data_digest == state.last_digest:
                 # The remembered reply survives even after its records leave
                 # the rolling window.  The whole request must fit: a tail
                 # beyond the current stream cannot be a replay.
                 if offset + len(data) <= state.offset:
-                    return copy.deepcopy(state.last_reply)
+                    return self.store.materialize_resume_reply(
+                        copy.deepcopy(state.last_reply))
                 return {
                     "error": "offset mismatch",
                     "next_offset": state.offset,
