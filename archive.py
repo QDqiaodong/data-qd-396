@@ -95,9 +95,10 @@ DATA_PREFIX = "archive.data."
 
 MAGIC = b"ARCV0001"
 JOURNAL_MAGIC = b"ARCJ0001"
-FORMAT_VERSION = 3
+FORMAT_VERSION = 4
 LEGACY_FORMAT_VERSION = 1
 RESUME_FORMAT_VERSION = 2
+V3_FORMAT_VERSION = 3
 INITIAL_JOURNAL_TOKEN = 1
 INITIAL_DATA_TOKEN = 1
 
@@ -110,6 +111,9 @@ TAG_RESUME = 5         # legacy: last request bytes / reply embedded
 TAG_RECORD_REFS = 6    # v3: ids, generations and data-file offsets
 TAG_RESUME_V3 = 7
 TAG_REDACT = 8
+TAG_RECORD_REFS_V4 = 9  # v4: as v6 plus a per-record content digest
+TAG_REPAIR = 10        # repair of one damaged record (id only; bytes are
+                       # written directly to the data file, never journaled)
 
 
 class ArchiveError(RuntimeError):
@@ -170,6 +174,15 @@ class ArchivedRecord:
     offset: int = -1
     length: int = 0
     redacted: bool = False
+    # SHA-256 of the record's original confirmed bytes.  ``None`` only occurs
+    # for records inherited from a pre-v4 snapshot that has not been rewritten
+    # yet; such records cannot be checked until the store next compacts.
+    digest: Optional[bytes] = None
+    # Derived at load/repair time by comparing the data-file bytes with
+    # ``digest``; never itself persisted.  A damaged record keeps its id,
+    # generation, position and ordering and is delivered as ``record: null``
+    # with ``damaged: true`` until an exact repair restores it.
+    damaged: bool = False
 
 
 @dataclass
@@ -449,6 +462,11 @@ def serialize_state(
         writer.u64(record.offset)
         writer.u32(record.length)
         writer.u8(1 if record.redacted else 0)
+        if record.digest is None:
+            writer.u8(0)
+        else:
+            writer.u8(1)
+            writer.buffer.extend(record.digest)
 
     _write_pages(writer, pages)
     _write_resume(writer, resume)
@@ -520,6 +538,44 @@ def _read_core_v3(reader: _ByteReader):
     return next_id, (generation, delimiter), records, redacted_any
 
 
+def _read_core_v4(reader: _ByteReader):
+    """Read v4 records: v3 metadata plus a per-record content digest."""
+    next_id = reader.u64()
+    generation = reader.u32()
+    delimiter = reader.u8()
+    if delimiter not in VALID_DELIMITERS:
+        raise ArchiveError("invalid persisted delimiter")
+    if next_id < 1:
+        raise ArchiveError("invalid persisted next id")
+    redacted_any = bool(reader.u8())
+
+    record_count = reader.u32()
+    records: Dict[int, ArchivedRecord] = {}
+    for _ in range(record_count):
+        record_id = reader.u64()
+        record_generation = reader.u32()
+        offset = reader.u64()
+        length = reader.u32()
+        redacted = bool(reader.u8())
+        if length > MAX_RECORD_BYTES:
+            raise ArchiveError("persisted record exceeds 1024 bytes")
+        if record_id in records:
+            raise ArchiveError("duplicate persisted record id")
+        digest = None
+        if reader.u8():
+            digest = reader.take(32)
+        records[record_id] = ArchivedRecord(
+            record_id=record_id,
+            generation=record_generation,
+            data=None,
+            offset=offset,
+            length=length,
+            redacted=redacted,
+            digest=digest,
+        )
+    return next_id, (generation, delimiter), records, redacted_any
+
+
 def _validate_pages(pages: Dict[str, ReaderPage],
                     records: Dict[int, ArchivedRecord]) -> None:
     for page in pages.values():
@@ -569,7 +625,7 @@ def deserialize_state_v3(
         raise ArchiveError("bad archive state magic")
     version = reader.u16()
     if version not in (LEGACY_FORMAT_VERSION, RESUME_FORMAT_VERSION,
-                       FORMAT_VERSION):
+                       V3_FORMAT_VERSION, FORMAT_VERSION):
         raise ArchiveError(f"unsupported archive state version {version}")
 
     data_token = 0
@@ -586,10 +642,16 @@ def deserialize_state_v3(
         next_id, profile, records = _read_core(reader)
         pages = _read_pages(reader)
         resume = _read_resume(reader, legacy=True)
-    else:
+    elif version == V3_FORMAT_VERSION:
         journal_token = reader.u64()
         data_token = reader.u64()
         next_id, profile, records, redacted_any = _read_core_v3(reader)
+        pages = _read_pages(reader)
+        resume = _read_resume(reader)
+    else:
+        journal_token = reader.u64()
+        data_token = reader.u64()
+        next_id, profile, records, redacted_any = _read_core_v4(reader)
         pages = _read_pages(reader)
         resume = _read_resume(reader)
 
@@ -625,6 +687,38 @@ def _record_refs_entry(new_records: List[ArchivedRecord]) -> bytes:
         writer.u64(record.offset)
         writer.u32(record.length)
     return _journal_entry(TAG_RECORD_REFS, writer.bytes())
+
+
+def _record_refs_v4_entry(new_records: List[ArchivedRecord]) -> bytes:
+    """V4 record entry: v3 metadata plus each record's content digest.
+
+    The digest is what lets a restart detect equal-length on-disk corruption
+    without trusting the (possibly also damaged) record bytes themselves.
+    """
+    writer = _ByteWriter()
+    writer.u32(len(new_records))
+    for record in new_records:
+        if record.digest is None:
+            raise ArchiveError("v4 record entry requires a content digest")
+        writer.u64(record.record_id)
+        writer.u32(record.generation)
+        writer.u64(record.offset)
+        writer.u32(record.length)
+        writer.buffer.extend(record.digest)
+    return _journal_entry(TAG_RECORD_REFS_V4, writer.bytes())
+
+
+def _repair_entry(record_id: int) -> bytes:
+    """Repair marker: the restored bytes live only in the data file.
+
+    Recording the id (never the content) keeps redaction guarantees: a crash
+    after this entry commits re-detects either intact bytes (healthy) or
+    mismatched bytes (still damaged), and no repaired plaintext is ever
+    recoverable from the journal.
+    """
+    writer = _ByteWriter()
+    writer.u64(record_id)
+    return _journal_entry(TAG_REPAIR, writer.bytes())
 
 
 def _page_entry(page: ReaderPage) -> bytes:
@@ -797,11 +891,47 @@ class ArchiveStore:
             # carried inline bytes.  Normalize to the externalized v3 layout
             # (a data file plus a snapshot naming it) before serving.
             self._normalize_layout()
+        elif self._needs_digest_upgrade_locked():
+            # A v3 (or older journal-replayed) archive opened for the first
+            # time by the damage-aware code.  Give every retained record a
+            # digest and switch the snapshot to v4 before serving, so an
+            # archive this version has opened is protected even if it is
+            # closed again without any new write.
+            self._upgrade_digests()
+            # The upgrade only rewrites metadata; a redaction whose physical
+            # wipe was interrupted still has to finish against the same data
+            # file, so run the usual recovery afterwards.
+            self._finish_redactions_locked()
         else:
             # A redaction may have committed its journal entry just before a
             # crash, before its bytes were wiped.  Complete that wipe now so
             # no recoverable copy survives recovery.
             self._finish_redactions_locked()
+
+    def _needs_digest_upgrade_locked(self) -> bool:
+        return any(record.digest is None
+                   for record in self.records.values())
+
+    def _upgrade_digests(self) -> None:
+        """Attach content digests and rewrite the snapshot in v4 form.
+
+        The live data file, its token and every record offset stay
+        untouched; only metadata is rewritten and the journal is reset to
+        the new snapshot token.
+        """
+        with self._state_lock:
+            for record in self.records.values():
+                if record.digest is not None:
+                    continue
+                if record.redacted:
+                    record.digest = hashlib.sha256(b"").digest()
+                    continue
+                body = record.data if record.data is not None else b""
+                record.digest = hashlib.sha256(bytes(body)).digest()
+                record.damaged = False
+        # A forced metadata compaction serializes through the commit lock and
+        # atomically swaps snapshot and journal; no record bytes move.
+        self._maybe_compact(force=True, allow_data_rewrite=False)
     # ------------------------------------------------------------------ #
     # Startup / journal handling
     # ------------------------------------------------------------------ #
@@ -847,12 +977,24 @@ class ArchiveStore:
                 pass
 
     def _hydrate_locked(self) -> None:
-        """Attach data-file bytes to metadata-only records."""
+        """Attach data-file bytes to metadata-only records.
+
+        Every record that carries a content digest is checked against the
+        bytes currently held in the data file.  Equal-length (or any other)
+        corruption therefore makes itself known on every restart and after
+        every data-file rewrite: the record stays at its own id/position but
+        is flagged ``damaged`` and never hands unverified bytes out as the
+        original record.
+        """
         for record in self.records.values():
             if record.redacted:
                 record.data = None
+                record.damaged = False
                 continue
             if record.data is not None:
+                # Inline bytes from a legacy v1/v2 snapshot: trust until the
+                # layout normalisation gives the record a digest.
+                record.damaged = False
                 continue
             if record.offset < 0:
                 continue
@@ -860,7 +1002,14 @@ class ArchiveStore:
             end = start + record.length
             if end > len(self._live_data):
                 raise ArchiveError("persisted record offset out of range")
-            record.data = bytes(self._live_data[start:end])
+            body = bytes(self._live_data[start:end])
+            record.data = body
+            if record.digest is not None:
+                record.damaged = (
+                    hashlib.sha256(body).digest() != record.digest
+                )
+            else:
+                record.damaged = False
 
     def _finish_redactions_locked(self) -> None:
         """Physically wipe every pending redacted byte range, durably."""
@@ -886,9 +1035,20 @@ class ArchiveStore:
             packed = bytearray()
             for record_id in sorted(self.records):
                 record = self.records[record_id]
+                if record.redacted:
+                    # Redacted content stays physically absent.
+                    record.offset = len(packed)
+                    record.length = 0
+                    if record.digest is None:
+                        record.digest = hashlib.sha256(b"").digest()
+                    continue
                 body = record.data or b""
                 record.offset = len(packed)
                 record.length = len(body)
+                # The v4 layout always carries a digest, so upgraded legacy
+                # records gain protection as part of the normalisation.
+                record.digest = hashlib.sha256(body).digest()
+                record.damaged = False
                 packed.extend(body)
             state_data = serialize_state(
                 new_journal_token,
@@ -1020,6 +1180,32 @@ class ArchiveStore:
                 )
                 if record_id >= self.next_id:
                     self.next_id = record_id + 1
+        elif tag == TAG_RECORD_REFS_V4:
+            count = reader.u32()
+            for _ in range(count):
+                record_id = reader.u64()
+                generation = reader.u32()
+                offset = reader.u64()
+                length = reader.u32()
+                digest = reader.take(32)
+                if length > MAX_RECORD_BYTES:
+                    raise ArchiveError("journal record exceeds 1024 bytes")
+                self.records[record_id] = ArchivedRecord(
+                    record_id=record_id, generation=generation,
+                    data=None, offset=offset, length=length,
+                    digest=digest,
+                )
+                if record_id >= self.next_id:
+                    self.next_id = record_id + 1
+        elif tag == TAG_REPAIR:
+            record_id = reader.u64()
+            # The bytes themselves are never journaled.  Whether the record
+            # is healthy is reconciled against its digest when the data file
+            # is hydrated, so a crash between the data write and this entry
+            # leaves the record either fully restored or still damaged.
+            record = self.records.get(record_id)
+            if record is not None and record.digest is not None:
+                record.damaged = False
         elif tag == TAG_PAGE:
             reader_name = chr(reader.u8())
             if reader_name not in READERS:
@@ -1237,6 +1423,31 @@ class ArchiveStore:
                             offset=len(packed),
                             length=0,
                             redacted=True,
+                            digest=record.digest,
+                        )
+                        continue
+                    if record.damaged:
+                        # Keep the id's slot and its original length; the bad
+                        # bytes themselves are copied as a placeholder and
+                        # still fail the digest check after the rewrite, so
+                        # the record stays damaged rather than being silently
+                        # promoted to a healthy-looking entry.
+                        body = (record.data
+                                if record.data is not None
+                                else b"\x00" * record.length)
+                        if len(body) != record.length:
+                            body = body[:record.length].ljust(record.length,
+                                                              b"\x00")
+                        new_offsets[record_id] = (len(packed), len(body))
+                        packed.extend(body)
+                        packed_records[record_id] = ArchivedRecord(
+                            record_id=record_id,
+                            generation=record.generation,
+                            data=bytes(body),
+                            offset=new_offsets[record_id][0],
+                            length=len(body),
+                            digest=record.digest,
+                            damaged=True,
                         )
                         continue
                     body = record.data if record.data is not None else b""
@@ -1248,6 +1459,7 @@ class ArchiveStore:
                         data=body,
                         offset=new_offsets[record_id][0],
                         length=len(body),
+                        digest=record.digest,
                     )
                 state_data = serialize_state(
                     new_token,
@@ -1376,26 +1588,69 @@ class ArchiveStore:
                 for index in range(offset, end):
                     self._live_data[index] = 0
 
+    def _overwrite_ranges(
+        self, ranges: List[Tuple[int, bytes]]
+    ) -> None:
+        """Overwrite in-place byte ranges of the live data file, durably.
+
+        Used by record repair: the restored bytes have exactly the original
+        length and land at the record's existing offset, so no layout, token
+        or length changes.  A short write raises ``OSError`` and leaves the
+        caller's transaction uncommitted.
+        """
+        if not ranges:
+            return
+        path = self._data_path(self._data_token)
+        fd = os.open(path, os.O_WRONLY)
+        try:
+            for offset, payload in ranges:
+                view = memoryview(payload)
+                written = 0
+                while written < len(view):
+                    chunk = os.pwrite(fd, view[written:], offset + written)
+                    if not chunk:
+                        raise OSError(errno.EIO, "short data write")
+                    written += chunk
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        with self._state_lock:
+            for offset, payload in ranges:
+                end = offset + len(payload)
+                if end <= len(self._live_data):
+                    self._live_data[offset:end] = payload
+
     def _transaction(self, build, allow_data_rewrite: bool = True):
         """Serialize a durable writer transaction.
 
         ``build`` runs under ``_state_lock`` against the committed view and
-        returns ``(data_bytes, entries, apply_callable, result, wipe)``.
-        ``wipe`` is an optional list of data-file byte ranges to zero after
-        the journal entry is durable but before any compaction can pack the
-        (about-to-be-redacted) bytes elsewhere.  Any new record ``data_bytes``
-        are appended to the data file and fsynced before the journal is
-        appended.  When ``entries`` is not ``None`` the durable journal append
-        runs; the in-memory state advances only after every durable write
-        succeeds.  A failure rolls the data file back to its pre-request
-        length and leaves the store exactly at its pre-request state.
+        returns ``(data_bytes, entries, apply_callable, result, wipe,
+        overwrite)``.  ``wipe`` is an optional list of data-file byte ranges
+        to zero after the journal entry is durable but before any compaction
+        can pack the (about-to-be-redacted) bytes elsewhere.  ``overwrite``
+        is an optional list of ``(offset, bytes)`` in-place rewrites used by
+        record repair; it is applied and fsynced before the journal entry so
+        a forced kill can only leave the record fully restored or still
+        damaged, never half-fixed.  Any new record ``data_bytes`` are appended
+        to the data file and fsynced before the journal is appended.  When
+        ``entries`` is not ``None`` the durable journal append runs; the
+        in-memory state advances only after every durable write succeeds.  A
+        failure rolls the data file back to its pre-request length and leaves
+        the store exactly at its pre-request state.
         """
         with self._commit_lock:
             with self._state_lock:
-                data_bytes, entries, apply_change, result, wipe = build()
+                data_bytes, entries, apply_change, result, wipe, overwrite = \
+                    build()
                 base_size = self._data_size
             if data_bytes:
                 self._append_data(data_bytes, base_size)
+            if overwrite:
+                # In-place repair bytes must be on disk before the journal
+                # entry names the record healthy.  A failure here changes
+                # nothing durable: the journal was not touched and the record
+                # remains damaged.
+                self._overwrite_ranges(overwrite)
             if entries is not None:
                 try:
                     self._append_payload(b"".join(entries), self.fault)
@@ -1502,13 +1757,13 @@ class ArchiveStore:
 
         def build():
             if profile == self.profile:
-                return b"", None, (lambda: None), None, None
+                return b"", None, (lambda: None), None, None, None
             entry = _profile_entry(profile)
 
             def apply_change():
                 self.profile = profile
 
-            return b"", [entry], apply_change, None, None
+            return b"", [entry], apply_change, None, None, None
 
         self._transaction(build)
 
@@ -1573,6 +1828,7 @@ class ArchiveStore:
                     data=record_data,
                     offset=base_offset + len(packing),
                     length=len(record_data),
+                    digest=hashlib.sha256(record_data).digest(),
                 )
                 packing.extend(record_data)
                 new_records.append(archived)
@@ -1582,7 +1838,7 @@ class ArchiveStore:
             committed["archive_ids"] = archive_ids
 
             if not new_records:
-                return b"", None, (lambda: None), committed, None
+                return b"", None, (lambda: None), committed, None, None
 
             def apply_change():
                 self.next_id = base_next_id + len(new_records)
@@ -1593,8 +1849,8 @@ class ArchiveStore:
                 self._data_size += len(packing)
                 self._prune_locked()
 
-            return (bytes(packing), [_record_refs_entry(new_records)],
-                    apply_change, committed, None)
+            return (bytes(packing), [_record_refs_v4_entry(new_records)],
+                    apply_change, committed, None, None)
 
         return self._transaction(build)
 
@@ -1638,6 +1894,7 @@ class ArchiveStore:
                     data=record_data,
                     offset=base_offset + len(packing),
                     length=len(record_data),
+                    digest=hashlib.sha256(record_data).digest(),
                 ))
                 packing.extend(record_data)
             reply = reply_factory(archive_ids)
@@ -1679,9 +1936,9 @@ class ArchiveStore:
 
             entries: List[bytes] = []
             if new_records:
-                entries.append(_record_refs_entry(new_records))
+                entries.append(_record_refs_v4_entry(new_records))
             entries.append(_resume_entry(name, state))
-            return bytes(packing), entries, apply_change, reply, None
+            return bytes(packing), entries, apply_change, reply, None, None
 
         return self._transaction(build)
 
@@ -1727,6 +1984,14 @@ class ArchiveStore:
                 "generation": record.generation,
                 "record": None,
                 "redacted": True,
+            }
+        if record.damaged:
+            # Never hand unverified bytes out as the original record.
+            return {
+                "id": record.record_id,
+                "generation": record.generation,
+                "record": None,
+                "damaged": True,
             }
         return {
             "id": record.record_id,
@@ -1786,7 +2051,7 @@ class ArchiveStore:
                 self.pages[reader] = page
                 self._prune_locked()
 
-            return b"", [_page_entry(page)], apply_change, None, None
+            return b"", [_page_entry(page)], apply_change, None, None, None
 
         self._transaction(build)
         with self._state_lock:
@@ -1811,7 +2076,7 @@ class ArchiveStore:
                 self.pages.pop(reader, None)
                 self._prune_locked()
 
-            return b"", [_ack_entry(reader)], apply_change, None, None
+            return b"", [_ack_entry(reader)], apply_change, None, None, None
 
         self._transaction(build)
         return {"acked": True}
@@ -1880,7 +2145,7 @@ class ArchiveStore:
         def build():
             for record_id in requested:
                 if not self._record_in_scope_locked(record_id):
-                    return b"", None, (lambda: None), False, None
+                    return b"", None, (lambda: None), False, None, None
             ranges = {
                 record_id: (
                     self.records[record_id].offset,
@@ -1898,15 +2163,97 @@ class ArchiveStore:
                     if record is not None:
                         record.redacted = True
                         record.data = None
+                        record.damaged = False
                 self._redacted_any = True
 
             return (b"", [_redact_entry(requested, ranges)],
-                    apply_change, True, to_wipe)
+                    apply_change, True, to_wipe, None)
 
         applied = self._transaction(build, allow_data_rewrite=False)
         if not applied:
             return {"error": "unknown record"}
         return {"redacted": requested}
+
+    def repair_record(self, record_id: object,
+                      record_hex: object) -> Dict[str, object]:
+        """Restore one damaged record from the operator's retained bytes.
+
+        The id keeps its archive slot, generation and ordering; only the
+        record content is written back to its existing data-file range.  The
+        supplied bytes must match the digest of the content originally
+        confirmed under that id.  Repeating the same repair is harmless and
+        succeeds again.  A redacted id can never be repaired, and an id that
+        has lost every reference is reported as unknown.
+        """
+        if type(record_id) is not int or isinstance(record_id, bool) \
+                or record_id < 1:
+            return {"error": "id must be a positive integer"}
+        if not isinstance(record_hex, str):
+            return {"error": "record must be a hexadecimal string"}
+        try:
+            payload = bytes.fromhex(record_hex)
+        except ValueError:
+            return {"error": "record must be a hexadecimal string"}
+        if len(payload) > MAX_RECORD_BYTES:
+            return {"error": f"record exceeds {MAX_RECORD_BYTES} bytes"}
+
+        def build():
+            record = self.records.get(record_id)
+            if record is None or not self._record_in_scope_locked(record_id):
+                return (b"", None, (lambda: None),
+                        {"error": "unknown record"}, None, None)
+            if record.redacted:
+                return (b"", None, (lambda: None),
+                        {"error": "redacted record"}, None, None)
+
+            if record.digest is not None:
+                matches = (
+                    hashlib.sha256(payload).digest() == record.digest
+                    and len(payload) == record.length
+                )
+            else:
+                # A pre-v4 record without a persisted digest: compare against
+                # the retained bytes directly.  Such a record cannot be
+                # detected as damaged anyway.
+                matches = (
+                    not record.damaged
+                    and record.data is not None
+                    and payload == record.data
+                )
+            if not matches:
+                return (b"", None, (lambda: None),
+                        {"error": "record mismatch"}, None, None)
+
+            if not record.damaged:
+                # Idempotent re-submission of the confirmed original.
+                return (b"", None, (lambda: None),
+                        {"repaired": record_id}, None, None)
+
+            target_offset = record.offset
+            target_length = record.length
+            if target_offset < 0 or len(payload) != target_length:
+                return (b"", None, (lambda: None),
+                        {"error": "record mismatch"}, None, None)
+            restored = ArchivedRecord(
+                record_id=record.record_id,
+                generation=record.generation,
+                data=bytes(payload),
+                offset=target_offset,
+                length=target_length,
+                digest=record.digest,
+                damaged=False,
+            )
+
+            def apply_change():
+                self.records[record_id] = restored
+                self._live_data[target_offset:target_offset + target_length] \
+                    = bytes(payload)
+
+            return (b"", [_repair_entry(record_id)], apply_change,
+                    {"repaired": record_id}, None,
+                    [(target_offset, bytes(payload))])
+
+        return self._transaction(build, allow_data_rewrite=False)
 
     def materialize_resume_reply(self, reply: dict) -> dict:
         """Rebuild a device's remembered reply from the retained records.
@@ -1935,6 +2282,10 @@ class ArchiveStore:
                         rebuilt.append({"generation": generation,
                                         "record": None,
                                         "redacted": True})
+                    elif record.damaged:
+                        rebuilt.append({"generation": record.generation,
+                                        "record": None,
+                                        "damaged": True})
                     else:
                         rebuilt.append({"generation": record.generation,
                                         "record": record.data.hex()})
