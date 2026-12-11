@@ -38,6 +38,7 @@ CONTROL_TRANSFER = b'T'
 CONTROL_DROP = b'D'
 CONTROL_SHUTDOWN = b'X'
 CONTROL_PROFILE = b'P'
+CONTROL_RESTORE = b'R'
 RESULT_OK = b'K'
 
 ENVELOPE_LIMIT = 4096
@@ -113,6 +114,10 @@ def worker_main(control_fd, limit):
     control = socket.socket(fileno=control_fd)
     profile = Profile()
     sessions = {}
+    # Last-known-good framer per session, captured before each request.  A
+    # rejected durable commit in the service restores one of these so a
+    # retried feed replays against the pre-request framer state.
+    rollback_points = {}
     write_frame(control, CONTROL_HELLO)
     init = read_frame(control)
     if init:
@@ -125,6 +130,11 @@ def worker_main(control_fd, limit):
             if tag == CONTROL_REQUEST:
                 (session_id,) = struct.unpack('>I', payload[:4])
                 framer = sessions.get(session_id)
+                # A feed mutates its framer; remember the good state first.
+                if framer is not None:
+                    rollback_points[session_id] = framer_state(framer)
+                else:
+                    rollback_points.pop(session_id, None)
                 result, framer = handle_line(profile, framer, payload[4:], limit)
                 if framer is not None:
                     sessions[session_id] = framer
@@ -138,10 +148,18 @@ def worker_main(control_fd, limit):
                 write_frame(control, json.dumps(snapshot).encode())
             elif tag == CONTROL_TRANSFER:
                 _apply_snapshot(profile, sessions, json.loads(payload), limit)
+                rollback_points.clear()
                 write_frame(control, RESULT_OK)
             elif tag == CONTROL_DROP:
                 (session_id,) = struct.unpack('>I', payload)
                 sessions.pop(session_id, None)
+                rollback_points.pop(session_id, None)
+                write_frame(control, RESULT_OK)
+            elif tag == CONTROL_RESTORE:
+                (session_id,) = struct.unpack('>I', payload)
+                point = rollback_points.pop(session_id, None)
+                if point is not None:
+                    sessions[session_id] = restore_framer(profile, point, limit)
                 write_frame(control, RESULT_OK)
             elif tag == CONTROL_PROFILE:
                 generation, delimiter = struct.unpack('>IB', payload)
@@ -266,6 +284,18 @@ class Worker:
             except OSError:
                 self._dead = True
 
+    def restore_session(self, session_id):
+        """Roll a session framer back to its last good state."""
+        frame = CONTROL_RESTORE + struct.pack('>I', session_id)
+        with self.lock:
+            if self._dead:
+                return
+            try:
+                write_frame(self.control, frame)
+                read_frame(self.control)
+            except OSError:
+                self._dead = True
+
     def set_profile(self, generation, delimiter):
         frame = (CONTROL_PROFILE
                  + struct.pack('>IB', generation, delimiter))
@@ -379,6 +409,11 @@ class WorkerPool:
             worker = self.active
         worker.drop(session_id)
 
+    def restore_session(self, session_id):
+        with self.lock:
+            worker = self.active
+        worker.restore_session(session_id)
+
     def set_active_profile(self, generation, delimiter):
         with self.lock:
             worker = self.active
@@ -485,10 +520,22 @@ class ManagementHandler(socketserver.StreamRequestHandler):
                         )
                     except ArchiveError as error:
                         result = {'error': str(error)}
+                    except OSError:
+                        result = {'error': 'archive write failed'}
+                elif self.server.archive is not None and op == 'peek':
+                    try:
+                        result = self.server.archive.peek(
+                            req.get('start'), req.get('count')
+                        )
+                    except ArchiveError as error:
+                        result = {'error': str(error)}
                 elif self.server.archive is not None and op == 'ack':
-                    result = self.server.archive.ack_page(
-                        req.get('reader'), req.get('page')
-                    )
+                    try:
+                        result = self.server.archive.ack_page(
+                            req.get('reader'), req.get('page')
+                        )
+                    except OSError:
+                        result = {'error': 'archive write failed'}
                 elif self.server.archive is None:
                     # Keep the unarchived management protocol byte-for-byte
                     # compatible with the original implementation.
@@ -496,7 +543,7 @@ class ManagementHandler(socketserver.StreamRequestHandler):
                 else:
                     result = {
                         'error': 'expected workers, stage, switch, safe_reload, '
-                                 'read or ack'
+                                 'read, peek or ack'
                     }
                 self.reply(result)
         except (ConnectionResetError, BrokenPipeError):
@@ -574,24 +621,42 @@ class Service:
                 if resume_req is not None:
                     return self.resume.handle_request(resume_req)
             result = self.pool.dispatch(session_id, line)
-            if self.archive is not None:
+            if self.archive is None:
+                return result
+
+            is_reload = (
+                isinstance(result, dict)
+                and 'error' not in result
+                and 'records' not in result
+                and type(result.get('generation')) is int
+            )
+            prior_profile = self.archive.profile_snapshot
+            try:
+                committed = self.archive.commit_device_result(result)
+            except (ArchiveError, OSError, ValueError):
+                # The durable commit rejected the whole request (e.g. a short
+                # journal write followed by ENOSPC).  The store kept its
+                # pre-request state; undo the in-worker framing change so the
+                # identical request retries as a first attempt on this same
+                # connection.
+                if is_reload:
+                    try:
+                        self.pool.set_active_profile(*prior_profile)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    self.pool.restore_session(session_id)
+                return {'error': 'archive write failed'}
+            if is_reload:
+                # Mirror a durable profile change into the active worker so
+                # connection-local feed framers see the same profile.
                 try:
-                    result = self.archive.commit_device_result(result)
-                    # Mirror a durable profile change into the active worker
-                    # so connection-local feed framers see the same profile.
-                    if (
-                        isinstance(result, dict)
-                        and 'error' not in result
-                        and 'records' not in result
-                        and type(result.get('generation')) is int
-                    ):
-                        self.pool.set_active_profile(
-                            result['generation'], result['delimiter']
-                        )
-                except (ArchiveError, OSError, ValueError,
-                        ProcessLookupError) as error:
-                    return {'error': f'archive persistence failed: {error}'}
-            return result
+                    self.pool.set_active_profile(
+                        committed['generation'], committed['delimiter']
+                    )
+                except ProcessLookupError:
+                    return {'error': 'worker unavailable'}
+            return committed
 
     def handle_safe_reload(self, expected, delimiter):
         with self.device_request_lock:
@@ -599,6 +664,8 @@ class Service:
                 result = self.resume.safe_reload(expected, delimiter)
             except ValueError as error:
                 return {'error': str(error)}
+            except (ArchiveError, OSError):
+                return {'error': 'archive write failed'}
             if 'error' not in result:
                 try:
                     self.pool.set_active_profile(

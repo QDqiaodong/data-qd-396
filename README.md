@@ -25,6 +25,8 @@ Omitting `--archive-dir` preserves the original in-memory protocol and responses
 
 A successful `feed` keeps its original `records` list and adds `archive_ids`. Each id corresponds, in response order, to one successfully decoded record; half records and oversized errors receive no id. Ids start at 1, are globally consecutive, and all successful records from one request receive consecutive ids in one atomic archive update. The archived raw record bytes, generation, id, and the latest successfully reloaded `(generation, delimiter)` are fsynced before the device reply is sent and survive a SIGKILL of the whole service group. A request whose reply was not sent is therefore recovered as either the complete request batch or no part of that batch.
 
+If a durable write accepts only part of a commit and then fails (for example the disk returns ENOSPC mid-append), the client receives `{"error":"archive write failed"}` and the TCP connection stays usable. The torn journal tail is discarded and the in-memory state is never advanced, so the request has exactly the effect of never having run: no archive id is consumed, the rolling window, profile generation, any half record and its bound generation, an in-progress oversized discard and the resume position / last successful reply all remain at their pre-request values. In archive mode the connection-local framer (or, for `resume_feed`, the durable device framer) is rolled back to its last good state as part of the same rejection. After the disk fault clears, resending the identical bytes on the same connection commits normally with the original, consecutive ids; no restart or worker change is needed. A `resume_feed` that receives this error and is then killed before retrying likewise leaves no trace of the failed batch after a restart.
+
 The management connection also accepts:
 
 ```json
@@ -38,6 +40,16 @@ The management connection also accepts:
 - Each reader has at most one outstanding page. While it is outstanding, every valid `read` for that reader returns the same token and complete original records, even after those ids leave the 512-record window.
 - `{"op":"ack","reader":"a","page":"<token>"}` releases only reader `a`'s current page and returns `{"acked":true}`. Unknown, stale or another reader's token returns `{"error":"unknown page"}` and releases nothing.
 - The two readers' pages may overlap. Acknowledging one does not affect the other's pinned page. Unacked pages pin their own up-to-256 records; writes and window advancement continue indefinitely.
+
+A read-only inspection call does not pin or acknowledge anything:
+
+```json
+{"op":"peek","start":400,"count":128}
+```
+
+- `start` is a positive id and `count` is 1–256. The single reply is `{"records":[...]}`, with the same `id` / `generation` / `record` fields and the same current 512-record window boundary as `read`; invalid parameters return `error`.
+- A `start` before the window returns `{"error":"archive gap","first":<first window id>}`; a `start` at or beyond the next id returns an empty `records` list. `peek` never returns a page token, never creates or releases a reader page, and never writes the journal.
+- It observes only committed state. Records of a write still in flight (even one whose partial bytes have already reached the disk) never appear, and previously visible ids are never reported as a gap. Because `peek` takes only the in-memory state lock and never waits on disk I/O, it answers promptly — within one second — on an independent management connection while an archive write is blocked waiting for the disk.
 
 The archive directory contains one atomically replaced binary state file, an append-only journal, plus a zero-length flock file; temporary files are removed on startup. At quiescence the retained state is bounded by the 512-record window and the two pinned pages (at most 1024 maximum-size records), keeping the total length of files in the directory below 1.75 MiB.
 

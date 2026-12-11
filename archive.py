@@ -17,19 +17,36 @@ A journal file carries a token in its header; every snapshot records the
 token of the journal that follows it.  A journal whose token does not match
 the snapshot is a stale file left by a crash during compaction and is
 ignored and reset.  A torn append at the tail of a journal is truncated on
-startup.  All mutations are serialized by one process-local lock, so a
-forced exit can leave either the whole batch of a request or none of it
-visible after recovery.
+startup.
+
+Commits use two locks: ``_commit_lock`` serializes writers and their journal
+ordering, while ``_state_lock`` guards the in-memory view.  The blocking
+journal write/fsync runs without holding ``_state_lock``; the in-memory state
+is advanced only after the durable write succeeds.  An online write that
+fails after accepting part of its bytes (e.g. ENOSPC) therefore leaves the
+store indistinguishable from the request never having run: the torn journal
+tail is truncated and no id, window record, page or resume state changes.
+Read-only management calls (``peek``) take only ``_state_lock`` and are never
+blocked by an in-flight disk write.
+
+The ``fault`` attribute (and, for service subprocesses, the ``ARCHIVE_FAULT``
+environment variable) is a deterministic fault-injection seam used by the
+test suite: a fault commits the configured number of full journal appends,
+then the next commit writes only a prefix of its payload and raises the
+configured OSError, optionally blocking until a gate file appears.  It is
+inert unless explicitly armed.
 """
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
 import secrets
 import struct
 import threading
+import time
 import zlib
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
@@ -73,6 +90,49 @@ TAG_RESUME = 5
 
 class ArchiveError(RuntimeError):
     """Raised when archive input or persisted state is invalid."""
+
+
+@dataclass
+class _Fault:
+    """Deterministic journal-write fault used by the test suite.
+
+    ``fail_commit`` counts one fsync'd journal append per commit.  The
+    ``fail_commit``-th commit is injected with a short write followed by the
+    configured OSError; ``partial_bytes`` (< payload length) is how much of
+    that payload reaches the file first.  For two-phase control, ``arrived``
+    names a file created once the faulting write is about to block (the store
+    no longer holds its state lock at that point), and ``gate`` names a file
+    the write waits for before performing the partial write and raising.
+    Tests create ``gate`` to release the blocked request.  Either path may be
+    omitted.
+    """
+
+    fail_commit: int
+    partial_bytes: int = 1
+    error: int = errno.ENOSPC
+    gate: Optional[str] = None
+    arrived: Optional[str] = None
+    committed: int = 0
+
+    @staticmethod
+    def from_environment() -> Optional["_Fault"]:
+        encoded = os.environ.get("ARCHIVE_FAULT")
+        if not encoded:
+            return None
+        try:
+            fields = dict(
+                part.split("=", 1) for part in encoded.split(",") if part
+            )
+            fault = _Fault(
+                fail_commit=int(fields["fail"]),
+                partial_bytes=int(fields.get("partial", "1")),
+                error=int(fields.get("errno", str(errno.ENOSPC))),
+                gate=fields.get("gate"),
+                arrived=fields.get("arrived"),
+            )
+        except (ValueError, KeyError) as error:
+            raise ArchiveError("invalid ARCHIVE_FAULT configuration") from error
+        return fault
 
 
 @dataclass(frozen=True)
@@ -523,7 +583,12 @@ class ArchiveStore:
                 f"archive directory is already in use: {self.directory}"
             ) from error
 
-        self._lock = threading.RLock()
+        self._state_lock = threading.RLock()
+        self._commit_lock = threading.Lock()
+        # Total number of fsynced journal appends for this process; backs the
+        # deterministic fault-injection ordinals.
+        self._commits_done = 0
+        self.fault: Optional[_Fault] = _Fault.from_environment()
         self._remove_temp_files()
 
         snapshot_token = 0
@@ -552,6 +617,9 @@ class ArchiveStore:
         self.journal_token, self._journal_bytes = self._open_journal(
             snapshot_token, have_snapshot
         )
+        # Set when a compaction has replaced the snapshot but could not reset
+        # the journal (e.g. ENOSPC); the next successful write retries it.
+        self._pending_reset_token: Optional[int] = None
 
     # ------------------------------------------------------------------ #
     # Startup / journal handling
@@ -695,11 +763,11 @@ class ArchiveStore:
 
     @property
     def profile_snapshot(self) -> Tuple[int, int]:
-        with self._lock:
+        with self._state_lock:
             return self.profile
 
     def resume_states(self) -> Dict[str, ResumeState]:
-        with self._lock:
+        with self._state_lock:
             return dict(self.resume)
 
     def worker_initial_snapshot(self) -> Dict[str, object]:
@@ -707,7 +775,9 @@ class ArchiveStore:
         return {"profile": [generation, delimiter], "sessions": {}}
 
     def close(self) -> None:
-        with self._lock:
+        # Take the writer lock so no commit is mid-flight while the flock is
+        # released.
+        with self._commit_lock:
             try:
                 fcntl.flock(self._file_lock, fcntl.LOCK_UN)
             except OSError:
@@ -728,36 +798,95 @@ class ArchiveStore:
     # Commit path
     # ------------------------------------------------------------------ #
 
-    def _append_commit(self, entries: List[bytes]) -> None:
-        """Append one commit's entries atomically and fsync before returning."""
-        if not entries:
-            return
-        payload = b"".join(entries)
+    def _journal_write_all(self, fd: int, payload: bytes,
+                           fault: Optional[_Fault]) -> None:
+        """Write ``payload`` to ``fd`` or fail after a partial write.
+
+        On success every payload byte is written.  A configured fault writes
+        only a prefix (the torn tail is truncated by the caller) and raises
+        the configured OSError, after optionally blocking on a gate so tests
+        can observe the committed state while the request is still in flight.
+        """
+        if (
+            fault is not None
+            and self._commits_done + 1 == fault.fail_commit
+            and fault.partial_bytes < len(payload)
+        ):
+            # Signal that the in-flight commit has reached the disk boundary
+            # with no state lock held, then optionally wait for the test to
+            # release the gate so it can observe the committed view first.
+            if fault.arrived is not None:
+                with open(fault.arrived, "w"):
+                    pass
+            if fault.gate is not None:
+                while not os.path.exists(fault.gate):
+                    time.sleep(0.01)
+            if fault.partial_bytes:
+                os.write(fd, payload[:fault.partial_bytes])
+                os.fsync(fd)
+            raise OSError(fault.error, os.strerror(fault.error))
+
+        written = 0
+        while written < len(payload):
+            chunk = os.write(fd, payload[written:])
+            if not chunk:
+                raise OSError(errno.EIO, "short journal write")
+            written += chunk
+
+    def _append_payload(self, payload: bytes,
+                        fault: Optional[_Fault]) -> None:
+        """Durably append one commit's payload, never mutating state on error.
+
+        The blocking write/fsync runs under ``_commit_lock`` but without
+        ``_state_lock`` so read-only management calls stay responsive.  A
+        failed append is followed by truncating the journal back to its
+        pre-commit length; the in-memory view is advanced by the caller only
+        once this returns.
+        """
         fd = os.open(self.journal_path, os.O_WRONLY | os.O_APPEND)
         try:
-            written = 0
-            while written < len(payload):
-                chunk = os.write(fd, payload[written:])
-                if not chunk:
-                    raise OSError("short journal write")
-                written += chunk
-            os.fsync(fd)
+            try:
+                self._journal_write_all(fd, payload, fault)
+                os.fsync(fd)
+            except OSError:
+                # Discard whatever prefix of the failed commit landed.  If
+                # this healing write also fails the next startup truncates
+                # the same torn tail because it cannot parse as an entry.
+                try:
+                    os.ftruncate(fd, self._journal_bytes)
+                    os.fsync(fd)
+                except OSError:
+                    pass
+                raise
         finally:
             os.close(fd)
+        # Count every durable append so ``fail_commit`` names a stable global
+        # commit ordinal even when the fault is armed partway through a run.
+        self._commits_done += 1
+        if fault is not None:
+            fault.committed = self._commits_done
         self._journal_bytes += len(payload)
-        if self._journal_bytes >= COMPACT_THRESHOLD:
-            self._compact_locked()
 
-    def _compact_locked(self) -> None:
-        new_token = self.journal_token + 1
-        state_data = serialize_state(
-            new_token,
-            self.next_id,
-            self.profile,
-            self.records,
-            self.pages,
-            self.resume,
-        )
+    def _maybe_compact(self, force: bool = False) -> None:
+        """Snapshot-compact the journal, tolerating a half-finished attempt.
+
+        Runs under ``_commit_lock`` only.  If the snapshot replacement
+        succeeds but the journal reset fails (typically ENOSPC), the snapshot
+        already contains every previously committed record and a later write
+        retries the reset; no committed data is lost.
+        """
+        if not force and self._journal_bytes < COMPACT_THRESHOLD:
+            return
+        with self._state_lock:
+            new_token = self.journal_token + 1
+            state_data = serialize_state(
+                new_token,
+                self.next_id,
+                self.profile,
+                self.records,
+                self.pages,
+                self.resume,
+            )
         fd = os.open(
             self.temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
         )
@@ -775,11 +904,64 @@ class ArchiveStore:
                 pass
             raise
 
-        # The snapshot claims the new token; only then replace the journal.
-        # A crash in between leaves a stale journal that startup ignores.
-        self._write_new_journal(new_token)
-        self.journal_token = new_token
-        self._journal_bytes = len(self._journal_header(new_token))
+        # The snapshot now claims the new token.  Reset the journal to match;
+        # if that fails the pending reset is retried by the next write, and a
+        # crash here is healed on startup via the snapshot/journal tokens.
+        try:
+            self._write_new_journal(new_token)
+        except OSError:
+            self._pending_reset_token = new_token
+            return
+        with self._state_lock:
+            self.journal_token = new_token
+            self._journal_bytes = len(self._journal_header(new_token))
+            self._pending_reset_token = None
+
+    def _transaction(self, build, apply):
+        """Serialize a durable writer transaction.
+
+        ``build`` runs under ``_state_lock`` against the committed view and
+        returns ``(entries, apply_callable, result)``; the durable append and
+        any compaction run without ``_state_lock``; ``apply`` advances the
+        in-memory state only after the journal is fsynced.  Any failure leaves
+        the store exactly at its pre-request state.
+        """
+        with self._commit_lock:
+            with self._state_lock:
+                entries, apply_change, result = build()
+            if not entries:
+                with self._state_lock:
+                    apply_change()
+                return result
+            self._append_payload(b"".join(entries), self.fault)
+            with self._state_lock:
+                apply_change()
+            # Post-commit disk maintenance never fails an already-durable
+            # request.  While a half-finished compaction is pending, new
+            # appends keep landing in the old-token journal; once the disk
+            # recovers, a fresh current-state compaction folds them into a new
+            # snapshot before that journal is replaced, so no committed entry
+            # is ever discarded.
+            self._maintain_journal()
+            return result
+
+    def _maintain_journal(self) -> None:
+        if self._pending_reset_token is not None:
+            try:
+                # Probe whether journal replacement works again.  If it does,
+                # compact from the live state (capturing every append made
+                # since the stalled snapshot) instead of using its stale
+                # token; if the disk is still full, leave everything in place.
+                self._maybe_compact(force=True)
+            except OSError:
+                return
+        else:
+            try:
+                self._maybe_compact()
+            except OSError:
+                # The commit itself already succeeded; leave compaction for a
+                # later write or the next startup.
+                pass
 
     def _window_first_locked(self) -> int:
         # next_id is one past the latest committed id.  The most recent 512
@@ -797,70 +979,98 @@ class ArchiveStore:
                 del self.records[record_id]
 
     def commit_profile(self, profile: Tuple[int, int]) -> None:
-        with self._lock:
+        if profile[1] not in VALID_DELIMITERS:
+            raise ArchiveError("invalid delimiter")
+
+        def build():
             if profile == self.profile:
-                return
-            if profile[1] not in VALID_DELIMITERS:
-                raise ArchiveError("invalid delimiter")
-            self.profile = profile
-            self._append_commit([_profile_entry(profile)])
+                return [], (lambda: None), None
+            entry = _profile_entry(profile)
+
+            def apply_change():
+                self.profile = profile
+
+            return [entry], apply_change, None
+
+        self._transaction(build, None)
+
+    @staticmethod
+    def _decoded_records(records: List[dict]):
+        """Decode a worker record list into (generation, data) pairs."""
+        decoded = []
+        for item in records:
+            if not isinstance(item, dict) or "error" in item:
+                continue
+            generation = item.get("generation")
+            record_hex = item.get("record")
+            if type(generation) is not int or not isinstance(record_hex, str):
+                continue
+            try:
+                record_data = bytes.fromhex(record_hex)
+            except ValueError as error:
+                raise ArchiveError(
+                    "worker produced non-hex record bytes"
+                ) from error
+            decoded.append((generation, record_data))
+        return decoded
 
     def commit_device_result(self, result: object) -> object:
-        """Commit a worker result and attach archive_ids to feed results."""
+        """Commit a worker result and attach archive_ids to feed results.
+
+        The supplied result is never mutated on a failed commit, so the same
+        request can be retried unchanged once the disk fault is cleared.
+        """
         if not isinstance(result, dict):
             return result
 
-        with self._lock:
-            # Successful reload results are exactly {generation, delimiter}.
-            if (
-                "error" not in result
-                and "records" not in result
-                and type(result.get("generation")) is int
-                and type(result.get("delimiter")) is int
-                and result["delimiter"] in VALID_DELIMITERS
-            ):
-                profile = (result["generation"], result["delimiter"])
-                if profile != self.profile:
-                    self.profile = profile
-                    self._append_commit([_profile_entry(profile)])
-                return result
+        # Successful reload results are exactly {generation, delimiter}.
+        if (
+            "error" not in result
+            and "records" not in result
+            and type(result.get("generation")) is int
+            and type(result.get("delimiter")) is int
+            and result["delimiter"] in VALID_DELIMITERS
+        ):
+            profile = (result["generation"], result["delimiter"])
+            self.commit_profile(profile)
+            return result
 
-            records = result.get("records")
-            if not isinstance(records, list):
-                return result
+        records = result.get("records")
+        if not isinstance(records, list):
+            return result
 
+        decoded = self._decoded_records(records)
+
+        def build():
+            base_next_id = self.next_id
             archive_ids: List[int] = []
             new_records: List[ArchivedRecord] = []
-            for item in records:
-                if not isinstance(item, dict) or "error" in item:
-                    continue
-                generation = item.get("generation")
-                record_hex = item.get("record")
-                if type(generation) is not int or not isinstance(record_hex, str):
-                    continue
-                try:
-                    record_data = bytes.fromhex(record_hex)
-                except ValueError as error:
-                    raise ArchiveError(
-                        "worker produced non-hex record bytes"
-                    ) from error
-
-                record_id = self.next_id
-                self.next_id += 1
+            for index, (generation, record_data) in enumerate(decoded):
+                record_id = base_next_id + index
                 archived = ArchivedRecord(
                     record_id=record_id,
                     generation=generation,
                     data=record_data,
                 )
-                self.records[record_id] = archived
                 new_records.append(archived)
                 archive_ids.append(record_id)
 
-            result["archive_ids"] = archive_ids
-            if new_records:
+            committed = dict(result)
+            committed["archive_ids"] = archive_ids
+
+            if not new_records:
+                return [], (lambda: None), committed
+
+            def apply_change():
+                self.next_id = base_next_id + len(new_records)
+                self.records.update(
+                    {archived.record_id: archived for archived in new_records}
+                )
                 self._prune_locked()
-                self._append_commit([_records_entry(new_records)])
-            return result
+
+            return [_records_entry(new_records)], apply_change, committed
+
+        return self._transaction(build, None)
 
     def commit_resume_write(
         self,
@@ -877,37 +1087,29 @@ class ArchiveStore:
         """Commit one advancing resume_feed request atomically.
 
         Record numbering, the device's new byte position / framer state and
-        the remembered last reply land in one fsynced journal commit.
+        the remembered last reply land in one fsynced journal commit.  A
+        failed commit changes nothing, so the identical request retries from
+        the pre-request position after the disk fault is cleared.
         """
         if name not in RESUME_DEVICES:
             raise ArchiveError("invalid resume device")
-        with self._lock:
-            archive_ids: List[int] = []
-            new_records: List[ArchivedRecord] = []
-            for item in records:
-                if not isinstance(item, dict) or "error" in item:
-                    continue
-                generation = item.get("generation")
-                record_hex = item.get("record")
-                if type(generation) is not int or not isinstance(record_hex, str):
-                    continue
-                try:
-                    record_data = bytes.fromhex(record_hex)
-                except ValueError as error:
-                    raise ArchiveError(
-                        "worker produced non-hex record bytes"
-                    ) from error
-                record_id = self.next_id
-                self.next_id += 1
-                archived = ArchivedRecord(
+        decoded = self._decoded_records(records)
+
+        def build():
+            base_next_id = self.next_id
+            archive_ids = [
+                base_next_id + index for index in range(len(decoded))
+            ]
+            new_records = [
+                ArchivedRecord(
                     record_id=record_id,
                     generation=generation,
                     data=record_data,
                 )
-                self.records[record_id] = archived
-                new_records.append(archived)
-                archive_ids.append(record_id)
-
+                for record_id, (generation, record_data) in zip(
+                    archive_ids, decoded
+                )
+            ]
             reply = reply_factory(archive_ids)
             state = ResumeState(
                 offset=next_offset,
@@ -918,19 +1120,27 @@ class ArchiveStore:
                 last_data=last_data,
                 last_reply=reply,
             )
-            self.resume[name] = state
-            self._prune_locked()
+
+            def apply_change():
+                if new_records:
+                    self.next_id = base_next_id + len(new_records)
+                    self.records.update(
+                        {arch.record_id: arch for arch in new_records}
+                    )
+                self.resume[name] = state
+                self._prune_locked()
 
             entries: List[bytes] = []
             if new_records:
                 entries.append(_records_entry(new_records))
             entries.append(_resume_entry(name, state))
-            self._append_commit(entries)
-            return reply
+            return entries, apply_change, reply
+
+        return self._transaction(build, None)
 
     def unfinished_resume_devices(self) -> List[str]:
         """Fixed devices not sitting on a record boundary, sorted by name."""
-        with self._lock:
+        with self._state_lock:
             return [
                 name
                 for name in RESUME_DEVICES
@@ -946,6 +1156,15 @@ class ArchiveStore:
                                 count: object) -> None:
         if reader not in READERS:
             raise ArchiveError("reader must be 'a' or 'b'")
+        if type(start) is not int or isinstance(start, bool) or start < 1:
+            raise ArchiveError("start must be a positive integer")
+        if type(count) is not int or isinstance(count, bool):
+            raise ArchiveError("count must be an integer from 1 to 256")
+        if not 1 <= count <= MAX_PAGE_COUNT:
+            raise ArchiveError("count must be from 1 to 256")
+
+    @staticmethod
+    def validate_peek_arguments(start: object, count: object) -> None:
         if type(start) is not int or isinstance(start, bool) or start < 1:
             raise ArchiveError("start must be a positive integer")
         if type(count) is not int or isinstance(count, bool):
@@ -978,7 +1197,7 @@ class ArchiveStore:
         assert isinstance(start, int)
         assert isinstance(count, int)
 
-        with self._lock:
+        with self._state_lock:
             current_page = self.pages.get(reader)
             if current_page is not None:
                 # An outstanding page is immutable for this reader.  Repeated
@@ -1007,16 +1226,23 @@ class ArchiveStore:
                 count=count,
                 record_ids=record_ids,
             )
-            self.pages[reader] = page
-            self._prune_locked()
-            self._append_commit([_page_entry(page)])
+
+        def build():
+            def apply_change():
+                self.pages[reader] = page
+                self._prune_locked()
+
+            return [_page_entry(page)], apply_change, None
+
+        self._transaction(build, None)
+        with self._state_lock:
             return self._page_response_locked(page)
 
     def ack_page(self, reader: object, page_token: object) -> Dict[str, object]:
         if reader not in READERS or not isinstance(page_token, str) or not page_token:
             return {"error": "unknown page"}
 
-        with self._lock:
+        with self._state_lock:
             current_page = self.pages.get(reader)
             if (
                 current_page is None
@@ -1026,7 +1252,43 @@ class ArchiveStore:
                 # page: an other-reader token must not release anything.
                 return {"error": "unknown page"}
 
-            del self.pages[reader]
-            self._prune_locked()
-            self._append_commit([_ack_entry(reader)])
-            return {"acked": True}
+        def build():
+            def apply_change():
+                self.pages.pop(reader, None)
+                self._prune_locked()
+
+            return [_ack_entry(reader)], apply_change, None
+
+        self._transaction(build, None)
+        return {"acked": True}
+
+    def peek(self, start: object, count: object) -> Dict[str, object]:
+        """Read-only view of the committed window without pinning a page.
+
+        Takes only ``_state_lock`` and performs no journal I/O, so it answers
+        even while a writer is blocked on a disk call.  An in-flight, not yet
+        committed write is invisible: its ids do not appear and previously
+        visible ids are never reported as a gap.
+        """
+        self.validate_peek_arguments(start, count)
+        assert isinstance(start, int)
+        assert isinstance(count, int)
+
+        with self._state_lock:
+            window_first = self._window_first_locked()
+            latest_id = self.next_id - 1
+            if start < window_first:
+                return {"error": "archive gap", "first": window_first}
+            if start > latest_id:
+                return {"records": []}
+            end_id = min(latest_id, start + count - 1)
+            records = []
+            for record_id in range(start, end_id + 1):
+                try:
+                    record = self.records[record_id]
+                except KeyError as error:
+                    raise ArchiveError(
+                        f"missing archived records: {[record_id]}"
+                    ) from error
+                records.append(self._record_response(record))
+            return {"records": records}

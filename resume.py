@@ -154,12 +154,14 @@ class ResumeManager:
                 last_data=data,
                 reply_factory=reply_factory,
             )
-        except ArchiveError as error:
-            # A persistence failure must not leave the in-memory framer ahead
-            # of the durable state.  Roll it back to the committed snapshot.
+        except (ArchiveError, OSError):
+            # The durable store rejected the whole commit and kept its
+            # pre-request state, including the journal tail.  Roll the
+            # in-memory framer back to that committed snapshot so retrying the
+            # identical request behaves as a first attempt.
             restored = self.store.resume_states()[device]
             self.framers[device] = self._restore_framer(restored)
-            return {"error": f"archive persistence failed: {error}"}
+            return {"error": "archive write failed"}
 
     def safe_reload(self, expected: object, delimiter: object) -> dict:
         # Reuse the same argument validation as a normal reload.
